@@ -553,3 +553,264 @@ TEST_CASE("kv book parity: partial decode_segments poisons slack, refuses "
   prune(root, ts.store);
   CHECK(ts.store.kv_pressure().cells_used == 0);
 }
+
+TEST_CASE("kv book parity: create at start_pos > 0 does not book or steal the "
+          "prefix") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts, /*start=*/7);
+  CHECK(ts.store.get(root)->floor == 7);
+  CHECK(ts.store.get(root)->position == 7);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+
+  BranchHandle sibling = make_branch(ts);
+  tokens(ts, sibling, 4);
+  CHECK(ts.store.kv_pressure().cells_used == 4);
+
+  tokens(ts, root, 2);
+  CHECK(ts.store.kv_pressure().cells_used == 6);
+  check_books(ts.store, {root, sibling});
+
+  prune(root, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 4);
+  check_books(ts.store, {sibling});
+  prune(sibling, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+
+  BranchHandle parent = make_branch(ts, /*start=*/7);
+  tokens(ts, parent, 2);
+  BranchHandle child = fork(parent, ts.store);
+  REQUIRE(child != INVALID_HANDLE);
+  tokens(ts, child, 1);
+  CHECK(ts.store.kv_pressure().cells_used == 3);
+  clear_kv_flags();
+  CHECK_THROWS_WITH(ts.store.evict(parent, 6, 8),
+                    "evict: range starts below the branch's owned prefix");
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+  check_books(ts.store, {parent, child});
+  ts.store.retainOnly(child);
+  CHECK(ts.store.kv_pressure().cells_used == 3);
+  check_books(ts.store, {child});
+  prune(child, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+}
+
+TEST_CASE(
+    "kv book parity: ledger records media and evict charges M-RoPE rows once") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts);
+  tokens(ts, root, 2);
+  const int32_t n_rows = 12, n_pos = 2, nppe = 4, n_embd = 2;
+  std::vector<float> rows(static_cast<size_t>(n_rows) * n_embd, 0.5f);
+  std::vector<llama_pos> pos(static_cast<size_t>(n_rows) * nppe, 2);
+  ts.store.decode_embd(root, rows.data(), n_rows, n_embd, n_pos, pos.data(),
+                       nppe, false, false);
+  tokens(ts, root, 4);
+  CHECK(ts.store.kv_pressure().cells_used == 2 + n_rows + 4);
+  check_books(ts.store, {root});
+
+  const auto before = ts.store.ledger(root);
+  REQUIRE(before.size() == 1);
+  CHECK(before[0].kind == LedgerRecord::Kind::Media);
+  CHECK(before[0].p0 == 2);
+  CHECK(before[0].p1 == 4);
+  REQUIRE(before[0].runs.size() == 1);
+  CHECK(before[0].runs[0].position == 2);
+  CHECK(before[0].runs[0].cells == static_cast<uint32_t>(n_rows));
+
+  llamaStubConfig().pos_max = 7;
+  const uint64_t rev_before = ts.store.revision(root);
+  ts.store.evict(root, 2, 3);
+  CHECK(ts.store.kv_pressure().cells_used == 2 + 4);
+  CHECK(ts.store.get(root)->evicted_own == static_cast<uint32_t>(n_rows));
+  CHECK(ts.store.get(root)->evicted_total == static_cast<uint32_t>(n_rows));
+  CHECK(ts.store.revision(root) == rev_before + 1);
+  check_books(ts.store, {root});
+  const auto after = ts.store.ledger(root);
+  REQUIRE(after.size() == 2);
+  CHECK(after[0].kind == LedgerRecord::Kind::Media);
+  CHECK(after[1].kind == LedgerRecord::Kind::Evicted);
+  CHECK(after[1].p0 == 2);
+  CHECK(after[1].p1 == 3);
+
+  // Empty image positions cost zero; overlapping evictions never
+  // double-subtract.
+  ts.store.evict(root, 3, 4);
+  CHECK(ts.store.kv_pressure().cells_used == 6);
+  ts.store.evict(root, 2, 3);
+  CHECK(ts.store.kv_pressure().cells_used == 6);
+  check_books(ts.store, {root});
+
+  BranchHandle keeper = make_keeper(ts);
+  prune(root, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 1);
+  check_books(ts.store, {keeper});
+  prune(keeper, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+}
+
+TEST_CASE("kv book parity: ledger records 1D media spans and evicts their "
+          "positions") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts);
+  tokens(ts, root, 1);
+  const int32_t n_rows = 4, n_pos = 4, nppe = 1, n_embd = 2;
+  std::vector<float> rows(static_cast<size_t>(n_rows) * n_embd, 0.5f);
+  std::vector<llama_pos> pos(n_rows);
+  for (int i = 0; i < n_rows; ++i)
+    pos[i] = 1 + i;
+  ts.store.decode_embd(root, rows.data(), n_rows, n_embd, n_pos, pos.data(),
+                       nppe, false, false);
+  tokens(ts, root, 2);
+  CHECK(ts.store.kv_pressure().cells_used == 1 + 4 + 2);
+
+  const auto ledger = ts.store.ledger(root);
+  REQUIRE(ledger.size() == 1);
+  CHECK(ledger[0].p0 == 1);
+  CHECK(ledger[0].p1 == 5);
+  CHECK(ledger[0].runs.empty());
+
+  llamaStubConfig().pos_max = 6;
+  ts.store.evict(root, 2, 4);
+  CHECK(ts.store.kv_pressure().cells_used == 1 + 2 + 2);
+  CHECK(ts.store.get(root)->evicted_own == 2);
+  check_books(ts.store, {root});
+}
+
+TEST_CASE("kv book parity: evict refusal order changes nothing") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts);
+  tokens(ts, root, 4);
+  BranchHandle child = fork(root, ts.store);
+  REQUIRE(child != INVALID_HANDLE);
+  llamaStubConfig().pos_max = 3;
+  const uint32_t cells = ts.store.kv_pressure().cells_used;
+  const auto before = ts.store.ledger(root);
+  const uint64_t rev = ts.store.revision(root);
+  clear_kv_flags();
+
+  CHECK_THROWS_WITH(ts.store.evict(root, -1, 1),
+                    "evict: requires p0 >= 0 and p1 > p0");
+  CHECK_THROWS_WITH(ts.store.evict(root, 1, 1),
+                    "evict: requires p0 >= 0 and p1 > p0");
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+
+  BranchHandle bad = make_branch(ts);
+  llamaStubConfig().decode_result = -2;
+  CHECK_THROWS_AS(step_one(ts, bad), lloyal::decode::DecodeError);
+  llamaStubConfig().decode_result = 0;
+  clear_kv_flags();
+  CHECK_THROWS_WITH(ts.store.evict(bad, 0, 1),
+                    "evict: branch is poisoned by a failed decode; prune it");
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+  prune(bad, ts.store);
+
+  // Parent root has a live child forked at position 4: any range starting below
+  // 4 is shared.
+  clear_kv_flags();
+  CHECK_THROWS_WITH(ts.store.evict(root, 1, 2),
+                    "evict: a live child shares cells in the range");
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+  prune(child, ts.store);
+
+  // Tail guard: p1 must stay below or at pos_max (never rewind the tail).
+  clear_kv_flags();
+  CHECK_THROWS_WITH(ts.store.evict(root, 1, 4),
+                    "evict: range reaches the tail of the sequence");
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+  CHECK(ts.store.kv_pressure().cells_used == cells);
+  CHECK(ts.store.ledger(root) == before);
+  CHECK(ts.store.revision(root) == rev);
+
+  // A refused kv::remove_range books nothing and leaves no eviction node.
+  llamaStubConfig().rm_ok = false;
+  clear_kv_flags();
+  CHECK_THROWS_WITH(ts.store.evict(root, 1, 2),
+                    "evict: kv::remove_range failed");
+  CHECK(llamaStubConfig().seq_rm_call_count == 1);
+  CHECK(ts.store.kv_pressure().cells_used == cells);
+  CHECK(ts.store.ledger(root) == before);
+  CHECK(ts.store.revision(root) == rev);
+  CHECK(ts.store.get(root)->evicted_own == 0);
+  llamaStubConfig().rm_ok = true;
+  prune(root, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+}
+
+TEST_CASE("kv book parity: evict refuses whole-stream contexts") {
+  TestStore ts;
+  llamaStubConfig().has_memory = false;
+  BranchHandle root = make_branch(ts);
+  clear_kv_flags();
+  CHECK_THROWS_WITH(ts.store.evict(root, 0, 1),
+                    "evict: whole-stream context has no ledger");
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+  prune(root, ts.store);
+}
+
+TEST_CASE("kv book parity: evict counters and ledger travel through fork, "
+          "fast_forward and retainOnly") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts);
+  const int32_t n_rows = 8, n_pos = 2, nppe = 4, n_embd = 2;
+  std::vector<float> rows(static_cast<size_t>(n_rows) * n_embd, 0.5f);
+  std::vector<llama_pos> pos(static_cast<size_t>(n_rows) * nppe, 0);
+  ts.store.decode_embd(root, rows.data(), n_rows, n_embd, n_pos, pos.data(),
+                       nppe, false, false);
+  tokens(ts, root, 4);
+  llamaStubConfig().pos_max = 5;
+  ts.store.evict(root, 0, 1); // evicts all 8 image rows
+  llamaStubConfig().pos_max = -1;
+  CHECK(ts.store.get(root)->evicted_own == 8);
+  CHECK(ts.store.get(root)->evicted_total == 8);
+
+  BranchHandle child = fork(root, ts.store);
+  REQUIRE(child != INVALID_HANDLE);
+  CHECK(ts.store.get(child)->evicted_own == 0);
+  CHECK(ts.store.get(child)->evicted_total == 8);
+  CHECK(ts.store.ledger(child) == ts.store.ledger(root));
+  tokens(ts, child, 2);
+  const uint32_t root_cells = ts.store.kv_pressure().cells_used;
+
+  // Child evicts one of its own text positions above fork_head.
+  llamaStubConfig().pos_max = 10;
+  ts.store.evict(child, 6, 7);
+  llamaStubConfig().pos_max = -1;
+  CHECK(ts.store.get(child)->evicted_own == 1);
+  CHECK(ts.store.get(child)->evicted_total == 9);
+  CHECK(ts.store.kv_pressure().cells_used == root_cells - 1);
+  CHECK(ts.store.ledger(root).size() == 2);
+  CHECK(ts.store.ledger(child).size() == 3);
+
+  fast_forward(root, child, ts.store);
+  CHECK(ts.store.get(child) == nullptr);
+  CHECK(ts.store.get(root)->evicted_own == 9);
+  CHECK(ts.store.get(root)->evicted_total == 9);
+  CHECK(ts.store.ledger(root).size() == 3);
+  check_books(ts.store, {root});
+
+  BranchHandle winner = fork(root, ts.store);
+  REQUIRE(winner != INVALID_HANDLE);
+  ts.store.retainOnly(winner);
+  CHECK(ts.store.get(winner)->evicted_own == 9);
+  CHECK(ts.store.get(winner)->evicted_total == 9);
+  CHECK(ts.store.ledger(winner).size() == 3);
+  check_books(ts.store, {winner});
+  prune(winner, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+}
+
+TEST_CASE("kv book parity: whole-stream decode_segments writes no ledger") {
+  TestStore ts;
+  llamaStubConfig().has_memory = false;
+  BranchHandle root = make_branch(ts);
+  std::vector<float> row_data(8 * 2, 0.5f);
+  TestSource source;
+  source.segs.resize(1);
+  source.segs[0] = embd_seg(row_data.data(), 8, 2, 2, 1);
+  const auto r = ts.store.decode_segments(root, source);
+  CHECK(r.cells == 8);
+  CHECK(ts.store.ledger(root).empty());
+  CHECK_THROWS_WITH(ts.store.evict(root, 0, 1),
+                    "evict: whole-stream context has no ledger");
+  prune(root, ts.store);
+}

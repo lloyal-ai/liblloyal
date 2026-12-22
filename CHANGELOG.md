@@ -5,6 +5,23 @@ All notable changes to liblloyal will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.3.0 - 2026-12-22
+
+- Branch KV eviction with exact books: `BranchStore::evict(handle, p0, p1)`
+  removes a live interior range only above `max(fork_head, floor)`, never a
+  tail cell or a range shared with a live child, and charges the exact cells
+  from an immutable per-branch ledger. `revision` and `ledger` reads expose the
+  branch's state and its media/evicted records. `evicted_own`/`evicted_total`
+  travel like embedding slack through fork, fast-forward, retainOnly, release
+  and reset.
+- `BranchState::floor` records a branch's creation position. A branch created
+  at `start_pos > 0` no longer steals unbooked prefix cells on release or
+  invents them on `retainOnly`.
+- Media landings through `decode_segments` and `decode_embd` append immutable
+  ledger records; M-RoPE rows carry their exact position runs and 1D-RoPE/SWA
+  media carry a plain span. Whole-stream contexts write no ledger and refuse
+  eviction.
+
 ## 3.2.1 - 2026-10-26
 
 - No change to the headers. CI builds llama.cpp for the AVX2 floor lloyal.node's
