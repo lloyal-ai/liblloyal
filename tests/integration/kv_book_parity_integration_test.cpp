@@ -127,10 +127,11 @@ TEST_CASE("fast forward: kv book parity fill-to-refusal agrees with "
     if (!decode_n(16))
       break;
   }
-  while (!refused) {
+  while (!refused && accepted <= n_ctx) {
     if (!decode_n(1))
       break;
   }
+  REQUIRE(refused);
 
   BranchState *st = store.get(root);
   REQUIRE(st != nullptr);
