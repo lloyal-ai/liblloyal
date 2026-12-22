@@ -3,6 +3,7 @@
  * and prunes isolate siblings, and filling the cache to refusal agrees with
  * kv_pressure().remaining.
  */
+#include "../kv_book_parity_support.hpp"
 #include "media_fixtures.hpp"
 #include "test_config.hpp"
 #include <cstdint>
@@ -10,7 +11,6 @@
 #include <doctest/doctest.h>
 #include <llama/llama.h>
 #include <lloyal/branch.hpp>
-#include <lloyal/chat_in.hpp>
 #include <lloyal/mtmd.hpp>
 #include <lloyal/tokenizer.hpp>
 #include <memory>
@@ -21,6 +21,7 @@
 
 using namespace lloyal;
 using namespace lloyal::branch;
+using lloyal::test::check_books;
 
 static const char *MODEL_PATH = std::getenv("LLAMA_TEST_MODEL");
 static const char *MMPROJ_PATH = std::getenv("LLAMA_MMPROJ_MODEL");
@@ -37,64 +38,10 @@ static const char *MMPROJ_PATH = std::getenv("LLAMA_MMPROJ_MODEL");
     return;                                                                    \
   }
 
-struct LlamaBackendGuard {
-  LlamaBackendGuard() { llama_backend_init(); }
-  ~LlamaBackendGuard() { llama_backend_free(); }
-};
-
-struct TestParams {
-  float temperature = 0.0f;
-  int32_t top_k = 0;
-  float top_p = 1.0f;
-  float min_p = 0.0f;
-  float typical_p = 1.0f;
-  float penalty_repeat = 1.0f;
-  float penalty_freq = 0.0f;
-  float penalty_present = 0.0f;
-  int32_t penalty_last_n = 64;
-  uint32_t seed = 42;
-};
-
-static uint32_t owned(const BranchState &st) {
-  return static_cast<uint32_t>(
-             st.position > st.fork_head ? st.position - st.fork_head : 0) +
-         st.img_slack_own;
-}
-
-static uint32_t booked(BranchStore &store,
-                       std::initializer_list<BranchHandle> live) {
-  uint32_t sum = 0;
-  for (BranchHandle h : live)
-    if (BranchState *st = store.get(h))
-      sum += owned(*st);
-  return sum;
-}
-
-static void check_books(BranchStore &store,
-                        std::initializer_list<BranchHandle> live) {
-  const uint32_t expected = booked(store, live);
-  const auto p = store.kv_pressure();
-  CHECK(p.cells_used == expected);
-  CHECK(p.remaining == (p.n_ctx > expected ? p.n_ctx - expected : 0));
-}
-
-static std::string image_prompt(const llama_model *model,
-                                const std::string &ask) {
-  chat_in::FormatInputs in;
-  in.messages_json =
-      std::string(
-          R"([{"role":"system","content":"You are a vision assistant. Answer briefly."},)"
-          R"({"role":"user","content":[{"type":"text","text":")") +
-      ask + std::string(R"("},{"type":"media_marker","text":")") +
-      mtmd_default_marker() + std::string(R"("}]}])");
-  in.enable_thinking = false;
-  return chat_in::format(model, in).prompt;
-}
-
 TEST_CASE(
     "kv book parity: filling the cache to refusal agrees with kv_pressure") {
   REQUIRE_MODEL();
-  LlamaBackendGuard guard;
+  TestConfig::LlamaBackendGuard guard;
   auto model = TestConfig::acquire_test_model();
   REQUIRE(model);
   const auto *vocab = llama_model_get_vocab(model.get());
@@ -110,7 +57,7 @@ TEST_CASE(
 
   BranchStore store(8);
   store.init_tenancy(ctx);
-  TestParams params;
+  TestConfig::GreedyParams params;
   BranchHandle root = create(ctx, model.get(), store, 0, params, 64);
   REQUIRE(root != INVALID_HANDLE);
 
@@ -157,6 +104,8 @@ TEST_CASE(
   CHECK(kv::pos_max(ctx, st->seq_id) == st->position - 1);
   CHECK(refused_rc == 1);
   CHECK_FALSE(st->poisoned);
+  CHECK(accepted == n_ctx);
+  CHECK(store.kv_pressure().remaining == 0);
   MESSAGE("filled " << accepted << " of " << n_ctx
                     << " booked cells before refusal");
   check_books(store, {root});
@@ -174,7 +123,7 @@ TEST_CASE(
 TEST_CASE(
     "kv book parity: fork, child work and prune keep sibling books isolated") {
   REQUIRE_MODEL();
-  LlamaBackendGuard guard;
+  TestConfig::LlamaBackendGuard guard;
   auto model = TestConfig::acquire_test_model();
   REQUIRE(model);
   const auto *vocab = llama_model_get_vocab(model.get());
@@ -190,7 +139,7 @@ TEST_CASE(
 
   BranchStore store(8);
   store.init_tenancy(ctx);
-  TestParams params;
+  TestConfig::GreedyParams params;
   BranchHandle root = create(ctx, model.get(), store, 0, params, 128);
   REQUIRE(root != INVALID_HANDLE);
 
@@ -252,7 +201,7 @@ TEST_CASE(
 TEST_CASE("multimodal: kv book parity across image slack, fork, fast-forward "
           "and retainOnly") {
   REQUIRE_VL();
-  LlamaBackendGuard guard;
+  TestConfig::LlamaBackendGuard guard;
   auto model = TestConfig::acquire_test_model();
   REQUIRE(model);
   mtmd_context *mtmd = TestConfig::acquire_mtmd(model.get());
@@ -271,15 +220,16 @@ TEST_CASE("multimodal: kv book parity across image slack, fork, fast-forward "
 
   BranchStore store(8);
   store.init_tenancy(ctx);
-  TestParams params;
+  TestConfig::GreedyParams params;
   BranchHandle root = create(ctx, model.get(), store, 0, params, 512);
   REQUIRE(root != INVALID_HANDLE);
 
-  const std::string prompt = image_prompt(model.get(), "Describe this image.");
+  const std::string prompt = std::string("Look: ") + mtmd_default_marker();
   std::vector<std::vector<uint8_t>> images{image};
   MtmdSource source(mtmd, prompt, images, std::span<const llama_token>(),
                     llama_model_n_embd_inp(model.get()));
   const auto r = store.decode_segments(root, source);
+  CHECK(static_cast<int64_t>(source.cells()) == r.cells);
   BranchState *rs = store.get(root);
   REQUIRE(rs != nullptr);
   const uint32_t slack = static_cast<uint32_t>(r.cells - r.advance);
