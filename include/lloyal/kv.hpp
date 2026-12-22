@@ -86,6 +86,12 @@ inline ggml_type from_str(const std::string& s) {
  * sequence. Replay re-runs the folds, which is why it is the portable form
  * and keeps working when the layer type changes underneath you.
  *
+ * A branch's interior eviction goes through BranchStore::evict(), not this
+ * wrapper: evict computes the exact cell cost from the branch ledger, refuses
+ * tail ranges (including the recurrent p0 == 0 sequence-clear trap) before
+ * touching KV, and keeps the branch books true. Raw remove_range bypasses
+ * those books.
+ *
  * @param ctx Llama context (must not be null)
  * @param seq Sequence ID (use 0 for single-sequence mode)
  * @param p0 Start position (inclusive)

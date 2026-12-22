@@ -77,6 +77,7 @@
 #include <deque>      // std::deque (pointer stability for BranchStore)
 #include <functional> // std::function
 #include <limits>     // std::numeric_limits
+#include <memory>
 #include <mutex>
 #include <span>       // std::span (C++20)
 #include <stdexcept>  // std::runtime_error
@@ -267,6 +268,48 @@ inline CachedSamplingParams snapshot_params(const P& p, uint32_t absent_seed) {
 inline uint32_t clock_seed() { return static_cast<uint32_t>(std::time(nullptr)); }
 
 // ===== BRANCH STATE =====
+// ===== KV LEDGER =====
+
+/// One position run of media cells: an M-RoPE image places many cells at one
+/// temporal position, while a 1D-RoPE/SWA image places one cell per position.
+struct LedgerRun {
+  llama_pos position = 0;
+  uint32_t cells = 0;
+  bool operator==(const LedgerRun&) const = default;
+};
+
+/// One immutable record in a branch's KV ledger. `p0`/`p1` are the half-open
+/// position span the media or eviction covered. `runs` is populated for media
+/// whose cells outnumber its position advance (M-RoPE); an empty `runs` on a
+/// Media record means one cell per position (1D-RoPE/SWA).
+struct LedgerRecord {
+  enum class Kind { Media, Evicted };
+  Kind kind = Kind::Media;
+  llama_pos p0 = 0;
+  llama_pos p1 = 0;
+  std::vector<LedgerRun> runs;
+  bool operator==(const LedgerRecord&) const = default;
+};
+
+/// A persistent, immutable ledger node. `fork` shares the chain by copying the
+/// head pointer; `fast_forward` swaps heads; new records prepend a node.
+struct LedgerNode {
+  LedgerRecord record;
+  std::shared_ptr<const LedgerNode> next;
+};
+
+/// Drop a ledger head, unlinking a uniquely-owned tail iteratively so a long
+/// chain cannot recurse through `~shared_ptr`.
+inline void drop_ledger(std::shared_ptr<const LedgerNode>& head) {
+  std::shared_ptr<const LedgerNode> node = std::move(head);
+  while (node && node.use_count() == 1) {
+    auto* mutable_node = const_cast<LedgerNode*>(node.get());
+    auto next = std::move(mutable_node->next);
+    node.reset();
+    node = std::move(next);
+  }
+}
+
 
 /**
  * @brief Consolidated mutable state for a single branch
@@ -322,6 +365,18 @@ struct BranchState {
   /// prefix via fork_head=0 and needs it). fork() copies total, zeroes own.
   uint32_t img_slack_own = 0;
   uint32_t img_slack_total = 0;
+
+  /// Cells below this position were not placed/booked by the store (a branch
+  /// created at start_pos > 0 starts with floor == start_pos). Release,
+  /// retainOnly and evict all account relative to it.
+  llama_pos floor = 0;
+  /// Evicted cells, travelling like embedding slack: `own` is what this
+  /// branch evicted since its fork; `total` is inherited + own. `release`
+  /// subtracts own; `retainOnly` promotes total to own.
+  uint32_t evicted_own = 0;
+  uint32_t evicted_total = 0;
+  /// Persistent immutable chain of media and evicted records.
+  std::shared_ptr<const LedgerNode> ledger;
 
   SamplerChainHandle sampler_chain = 0;  ///< Handle into BranchStore's sampler registry
   GrammarHandle grammar = 0;             ///< Handle into BranchStore's grammar registry
@@ -520,6 +575,7 @@ public:
       if (slots_[i].in_use) {
         free_branch_resources(slots_[i]);
       }
+      drop_ledger(slots_[i].ledger);
     }
   }
 
@@ -575,10 +631,12 @@ public:
     // n_tokens while position advances by n_pos) — add the branch's own
     // slack so the pressure gauge recovers exactly what was decoded.
     {
+      const llama_pos base = std::max(st->fork_head, st->floor);
       uint32_t unique = st->img_slack_own;
-      if (st->position > st->fork_head) {
-        unique += static_cast<uint32_t>(st->position - st->fork_head);
+      if (st->position > base) {
+        unique += static_cast<uint32_t>(st->position - base);
       }
+      unique = st->evicted_own >= unique ? 0 : unique - st->evicted_own;
       if (unique > 0) {
         cells_used_ = (unique <= cells_used_) ? cells_used_ - unique : 0;
       }
@@ -659,7 +717,12 @@ public:
     // slack becomes the inherited total, and the pressure counter is the
     // prefix's real cell count: position-delta + embedding-row slack.
     w->img_slack_own = w->img_slack_total;
-    cells_used_ = static_cast<uint32_t>(w->position) + w->img_slack_total;
+    w->evicted_own = w->evicted_total;
+    const llama_pos live_base = w->floor;
+    const uint32_t live_positions = w->position > live_base
+        ? static_cast<uint32_t>(w->position - live_base) : 0;
+    const uint32_t owned = live_positions + w->img_slack_total;
+    cells_used_ = w->evicted_total >= owned ? 0 : owned - w->evicted_total;
     ++w->revision;
   }
 
@@ -729,16 +792,96 @@ public:
     std::swap(a->last_candidates, p->last_candidates);
     std::swap(a->metrics, p->metrics);
     std::swap(a->logit_bias, p->logit_bias);
+    std::swap(a->ledger, p->ledger);
     a->position = p->position;
     a->img_slack_own += p->img_slack_own;
     a->img_slack_total = p->img_slack_total;
+    a->evicted_own += p->evicted_own;
+    a->evicted_total = p->evicted_total;
     ++a->revision;
 
     // The child's range is the parent's now, so its release subtracts nothing;
     // it evicts the sequence and frees the resources the parent held before.
     p->position = p->fork_head;
     p->img_slack_own = 0;
+    p->evicted_own = 0;
     release(child);
+  }
+
+  /**
+   * @brief Evict a live interior range from this branch's KV cache.
+   *
+   * Removes only cells this branch owns above max(fork_head, floor), never a
+   * tail cell and never a range shared with a live child. The exact cost is
+   * computed from the branch's immutable ledger, so media rows cost their
+   * real cell count and already-evicted ranges cost zero. Refusals are
+   * checked in order and change nothing.
+   */
+  void evict(BranchHandle handle, llama_pos p0, llama_pos p1) {
+    BranchState* st = get(handle);
+    if (!st) throw std::runtime_error("evict: invalid branch handle");
+    if (p0 < 0 || p1 <= p0) {
+      throw std::runtime_error("evict: requires p0 >= 0 and p1 > p0");
+    }
+    if (st->poisoned) {
+      throw std::runtime_error("evict: branch is poisoned by a failed decode; prune it");
+    }
+    if (decode::reading_of(st->ctx).whole()) {
+      throw std::runtime_error("evict: whole-stream context has no ledger");
+    }
+    if (p0 < std::max(st->fork_head, st->floor)) {
+      throw std::runtime_error("evict: range starts below the branch's owned prefix");
+    }
+    for (BranchHandle ch : st->children) {
+      const BranchState* child = get(ch);
+      if (child && child->fork_head > p0) {
+        throw std::runtime_error("evict: a live child shares cells in the range");
+      }
+    }
+    if (st->seq_id == kv::NO_LEASE) {
+      throw std::runtime_error("evict: branch has no lease");
+    }
+    if (p1 > kv::pos_max(st->ctx, st->seq_id)) {
+      throw std::runtime_error("evict: range reaches the tail of the sequence");
+    }
+
+    const uint32_t cost = ledger_live_cells(*st, p0, p1);
+    std::shared_ptr<const LedgerNode> node;
+    try {
+      auto fresh = std::make_shared<LedgerNode>();
+      fresh->record = LedgerRecord{LedgerRecord::Kind::Evicted, p0, p1, {}};
+      fresh->next = st->ledger;
+      node = std::move(fresh);
+    } catch (...) {
+      st->poison();
+      throw;
+    }
+    if (!kv::remove_range(st->ctx, st->seq_id, p0, p1)) {
+      throw std::runtime_error("evict: kv::remove_range failed");
+    }
+    cells_used_ = cost <= cells_used_ ? cells_used_ - cost : 0;
+    st->evicted_own += cost;
+    st->evicted_total += cost;
+    st->ledger = std::move(node);
+    ++st->revision;
+  }
+
+  /// Synchronous read: the branch's current revision (0 for an invalid handle).
+  uint64_t revision(BranchHandle h) const {
+    const BranchState* st = get(h);
+    return st ? st->revision : 0;
+  }
+
+  /// Synchronous read: ledger records oldest to newest (empty for invalid handle).
+  std::vector<LedgerRecord> ledger(BranchHandle h) const {
+    std::vector<LedgerRecord> out;
+    const BranchState* st = get(h);
+    if (!st) return out;
+    for (const LedgerNode* n = st->ledger.get(); n; n = n->next.get()) {
+      out.push_back(n->record);
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
   }
 
   // ===== TOPOLOGY QUERIES =====
@@ -1385,7 +1528,8 @@ public:
           "poisoned, prune it and replay onto a fresh one");
     }
 
-    land_rows(*state, n_tokens, n_pos, want_logits);
+    land_rows(*state, n_tokens, n_pos, want_logits, pos,
+              !decode::reading_of(state->ctx).whole());
   }
 
   /**
@@ -1435,6 +1579,7 @@ public:
     }
 
     const llama_pos start_pos = state->position;
+    const bool whole_stream = decode::reading_of(state->ctx).whole();
     DecodeSegmentsResult result;
 
     std::vector<size_t> landed_by_input;
@@ -1452,7 +1597,8 @@ public:
         if (seg.kind == decode::Segment::Kind::Text) {
           land_tokens(*state, seg.cells, -1);
         } else {
-          land_rows(*state, seg.cells, seg.n_pos, seg.has_logits);
+          land_rows(*state, seg.cells, seg.n_pos, seg.has_logits,
+                    whole_stream ? nullptr : segment_pos_.data(), !whole_stream);
         }
         result.cells += seg.cells;
         report(seg);
@@ -1552,6 +1698,54 @@ public:
   }
 
 private:
+  /// Exact live cells in [p0, p1) according to this branch's immutable ledger.
+  uint32_t ledger_live_cells(const BranchState& st, llama_pos p0, llama_pos p1) const {
+    if (p1 <= p0) return 0;
+    std::vector<const LedgerRecord*> media;
+    std::vector<std::pair<llama_pos, llama_pos>> evicted;
+    for (const LedgerNode* n = st.ledger.get(); n; n = n->next.get()) {
+      if (n->record.kind == LedgerRecord::Kind::Media) {
+        media.push_back(&n->record);
+      } else if (n->record.p1 > n->record.p0) {
+        evicted.emplace_back(n->record.p0, n->record.p1);
+      }
+    }
+    std::sort(evicted.begin(), evicted.end());
+    std::vector<std::pair<llama_pos, llama_pos>> merged;
+    for (const auto& [a, b] : evicted) {
+      if (!merged.empty() && a <= merged.back().second) {
+        merged.back().second = std::max(merged.back().second, b);
+      } else {
+        merged.emplace_back(a, b);
+      }
+    }
+    const auto cost_without_evictions = [&](llama_pos a, llama_pos b) -> uint64_t {
+      const llama_pos lo = std::max(a, st.floor);
+      const llama_pos hi = b;
+      if (hi <= lo) return 0;
+      uint64_t cost = static_cast<uint64_t>(hi - lo);
+      for (const LedgerRecord* rec : media) {
+        const llama_pos s = std::max(lo, rec->p0);
+        const llama_pos e = std::min(hi, rec->p1);
+        if (e <= s || rec->runs.empty()) continue;
+        cost -= static_cast<uint64_t>(e - s);
+        for (const LedgerRun& run : rec->runs) {
+          if (run.position >= s && run.position < e) cost += run.cells;
+        }
+      }
+      return cost;
+    };
+    uint64_t total = cost_without_evictions(p0, p1);
+    for (const auto& [a, b] : merged) {
+      const llama_pos s = std::max(a, p0);
+      const llama_pos e = std::min(b, p1);
+      if (e <= s) continue;
+      const uint64_t removed = cost_without_evictions(s, e);
+      total = removed >= total ? 0 : total - removed;
+    }
+    return static_cast<uint32_t>(total);
+  }
+
   /// @brief Move a branch's books for tokens that landed: position, revision and
   /// cells, then the logits at `logits_index` in that dispatch (-1 for its last).
   void land_tokens(BranchState& state, int32_t n_tokens, int32_t logits_index) {
@@ -1562,14 +1756,63 @@ private:
   }
 
   /// @brief Move a branch's books for embedding rows that landed: cells by
-  /// `n_rows`, position by `n_pos`, the gap kept as image slack.
-  void land_rows(BranchState& state, int32_t n_rows, llama_pos n_pos, bool with_logits) {
+  /// `n_rows`, position by `n_pos`, the gap kept as image slack, and a media
+  /// record appended to the ledger. `temporal_positions` points at the first
+  /// (temporal) section of a section-major position buffer; `record_media`
+  /// is false on whole-stream contexts, which never own a ledger.
+  void land_rows(BranchState& state, int32_t n_rows, llama_pos n_pos, bool with_logits,
+                 const llama_pos* temporal_positions = nullptr, bool record_media = true) {
+    const llama_pos p0 = state.position;
     state.position += n_pos;
     cells_used_ += static_cast<uint32_t>(n_rows);
     const uint32_t slack = static_cast<uint32_t>(n_rows - n_pos);
     state.img_slack_own += slack;
     state.img_slack_total += slack;
     ++state.revision;
+
+    if (record_media) {
+      try {
+        LedgerRecord record;
+        record.kind = LedgerRecord::Kind::Media;
+        record.p0 = p0;
+        record.p1 = p0 + n_pos;
+        bool plain_span = false;
+        if (temporal_positions && n_rows == n_pos) {
+          plain_span = true;
+          for (int32_t i = 0; i < n_rows; ++i) {
+            if (temporal_positions[i] != p0 + i) {
+              plain_span = false;
+              break;
+            }
+          }
+        } else if (!temporal_positions && n_rows == n_pos) {
+          plain_span = true;
+        }
+        if (!plain_span) {
+          if (temporal_positions) {
+            std::vector<llama_pos> positions(temporal_positions,
+                                             temporal_positions + n_rows);
+            std::sort(positions.begin(), positions.end());
+            for (llama_pos t : positions) {
+              if (!record.runs.empty() && record.runs.back().position == t) {
+                ++record.runs.back().cells;
+              } else {
+                record.runs.push_back(LedgerRun{t, 1});
+              }
+            }
+          } else {
+            record.runs.push_back(LedgerRun{p0, static_cast<uint32_t>(n_rows)});
+          }
+        }
+        auto node = std::make_shared<LedgerNode>();
+        node->record = std::move(record);
+        node->next = std::move(state.ledger);
+        state.ledger = std::move(node);
+      } catch (...) {
+        state.poison();
+        throw;
+      }
+    }
 
     if (with_logits) {
       state.capture_logits(-1);
@@ -1616,6 +1859,10 @@ private:
     slot.poisoned = false;
     slot.img_slack_own = 0;
     slot.img_slack_total = 0;
+    slot.floor = 0;
+    slot.evicted_own = 0;
+    slot.evicted_total = 0;
+    drop_ledger(slot.ledger);
     slot.sampler_chain = 0;
     slot.grammar = 0;
     slot.grammar_sample_first = false;
@@ -1727,7 +1974,8 @@ private:
  * @param ctx Llama context (not owned, must outlive branch)
  * @param model Llama model (not owned, used for vocab size and sampler init)
  * @param s Branch store to allocate from
- * @param start_pos Starting decode position (typically prompt length after prefill)
+ * @param start_pos Starting decode position (typically prompt length after prefill);
+ *        cells below it are not booked (the branch floor is start_pos)
  * @param params Sampling parameters (temperature, top_k, top_p, penalties, etc.)
  * @param n_batch Batch size for decode operations (default 512)
  * @param grammar_str GBNF grammar string, or nullptr for unconstrained generation
@@ -1777,6 +2025,7 @@ inline BranchHandle create(
   state->model = model;
   // seq_id already stamped by allocate()
   state->position = start_pos;
+  state->floor = start_pos;
   state->n_batch = n_batch;
 
   state->n_vocab = n_vocab;
@@ -1866,11 +2115,15 @@ inline BranchHandle fork(BranchHandle source, BranchStore& s, ForkOpts opts = {}
   dst->seq_id = new_seq_id;
   dst->position = src->position;
   dst->fork_head = src->position;
+  dst->floor = src->floor;
   dst->fork_revision = src->revision;
   dst->poisoned = src->poisoned;
-  // Inherit the prefix's embedding-row slack; the child owns none yet.
+  // Inherit the prefix's embedding-row slack and evictions; the child owns none yet.
   dst->img_slack_total = src->img_slack_total;
   dst->img_slack_own = 0;
+  dst->evicted_total = src->evicted_total;
+  dst->evicted_own = 0;
+  dst->ledger = src->ledger;
   dst->n_batch = src->n_batch;
   dst->n_vocab = src->n_vocab;
 
