@@ -838,6 +838,9 @@ public:
         throw std::runtime_error("evict: a live child shares cells in the range");
       }
     }
+    if (st->seq_id == kv::NO_LEASE) {
+      throw std::runtime_error("evict: branch has no lease");
+    }
     if (p1 > kv::pos_max(st->ctx, st->seq_id)) {
       throw std::runtime_error("evict: range reaches the tail of the sequence");
     }
@@ -1768,27 +1771,39 @@ private:
     ++state.revision;
 
     if (record_media) {
-      LedgerRecord record;
-      record.kind = LedgerRecord::Kind::Media;
-      record.p0 = p0;
-      record.p1 = p0 + n_pos;
-      if (n_rows > n_pos) {
-        if (temporal_positions) {
-          std::vector<llama_pos> positions(temporal_positions,
-                                           temporal_positions + n_rows);
-          std::sort(positions.begin(), positions.end());
-          for (llama_pos t : positions) {
-            if (!record.runs.empty() && record.runs.back().position == t) {
-              ++record.runs.back().cells;
-            } else {
-              record.runs.push_back(LedgerRun{t, 1});
+      try {
+        LedgerRecord record;
+        record.kind = LedgerRecord::Kind::Media;
+        record.p0 = p0;
+        record.p1 = p0 + n_pos;
+        bool plain_span = false;
+        if (temporal_positions && n_rows == n_pos) {
+          plain_span = true;
+          for (int32_t i = 0; i < n_rows; ++i) {
+            if (temporal_positions[i] != p0 + i) {
+              plain_span = false;
+              break;
             }
           }
-        } else {
-          record.runs.push_back(LedgerRun{p0, static_cast<uint32_t>(n_rows)});
+        } else if (!temporal_positions && n_rows == n_pos) {
+          plain_span = true;
         }
-      }
-      try {
+        if (!plain_span) {
+          if (temporal_positions) {
+            std::vector<llama_pos> positions(temporal_positions,
+                                             temporal_positions + n_rows);
+            std::sort(positions.begin(), positions.end());
+            for (llama_pos t : positions) {
+              if (!record.runs.empty() && record.runs.back().position == t) {
+                ++record.runs.back().cells;
+              } else {
+                record.runs.push_back(LedgerRun{t, 1});
+              }
+            }
+          } else {
+            record.runs.push_back(LedgerRun{p0, static_cast<uint32_t>(n_rows)});
+          }
+        }
         auto node = std::make_shared<LedgerNode>();
         node->record = std::move(record);
         node->next = std::move(state.ledger);

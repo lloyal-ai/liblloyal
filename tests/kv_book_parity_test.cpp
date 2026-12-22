@@ -814,3 +814,40 @@ TEST_CASE("kv book parity: whole-stream decode_segments writes no ledger") {
                     "evict: whole-stream context has no ledger");
   prune(root, ts.store);
 }
+
+TEST_CASE("kv book parity: M-RoPE rows at one position with n_rows == n_pos "
+          "carry runs") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts);
+  tokens(ts, root, 1);
+  const int32_t n_rows = 4, n_pos = 4, nppe = 4, n_embd = 2;
+  std::vector<float> row_data(static_cast<size_t>(n_rows) * n_embd, 0.5f);
+  std::vector<llama_pos> pos(static_cast<size_t>(n_rows) * nppe, 1);
+  ts.store.decode_embd(root, row_data.data(), n_rows, n_embd, n_pos, pos.data(),
+                       nppe, false, false);
+  tokens(ts, root, 2);
+
+  const auto ledger = ts.store.ledger(root);
+  REQUIRE(ledger.size() == 1);
+  REQUIRE(ledger[0].runs.size() == 1);
+  CHECK(ledger[0].runs[0].position == 1);
+  CHECK(ledger[0].runs[0].cells == static_cast<uint32_t>(n_rows));
+
+  llamaStubConfig().pos_max = 6;
+  ts.store.evict(root, 1, 2);
+  CHECK(ts.store.kv_pressure().cells_used == 1 + 2);
+  CHECK(ts.store.get(root)->evicted_own == static_cast<uint32_t>(n_rows));
+  check_books(ts.store, {root});
+  prune(root, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+}
+
+TEST_CASE("kv book parity: evict refuses a branch with no lease") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts);
+  tokens(ts, root, 2);
+  ts.store.get(root)->seq_id = NO_LEASE;
+  clear_kv_flags();
+  CHECK_THROWS_WITH(ts.store.evict(root, 0, 1), "evict: branch has no lease");
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+}
