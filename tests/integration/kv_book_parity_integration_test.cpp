@@ -38,8 +38,8 @@ static const char *MMPROJ_PATH = std::getenv("LLAMA_MMPROJ_MODEL");
     return;                                                                    \
   }
 
-TEST_CASE(
-    "kv book parity: filling the cache to refusal agrees with kv_pressure") {
+TEST_CASE("fast forward: kv book parity fill-to-refusal agrees with "
+          "kv_pressure") {
   REQUIRE_MODEL();
   TestConfig::LlamaBackendGuard guard;
   auto model = TestConfig::acquire_test_model();
@@ -66,10 +66,46 @@ TEST_CASE(
   REQUIRE(!tokens.empty());
   DecodeScatterItem seed{root, std::span<const llama_token>(tokens)};
   store.decode_scatter(std::span<const DecodeScatterItem>(&seed, 1));
+  const uint32_t prefix = static_cast<uint32_t>(tokens.size());
+  CHECK(store.kv_pressure().cells_used == prefix);
+
+  // Run a real fork/fast-forward/prune lifecycle before filling: books must
+  // still describe the live cache after branches have come and gone.
+  auto suffix = tokenizer::tokenize(vocab, " Paris.", false, false);
+  REQUIRE(!suffix.empty());
+  BranchHandle a = fork(root, store);
+  BranchHandle b = fork(root, store);
+  REQUIRE(a != INVALID_HANDLE);
+  REQUIRE(b != INVALID_HANDLE);
+  const llama_seq_id root_seq = store.get(root)->seq_id;
+  const llama_seq_id b_seq = store.get(b)->seq_id;
+  DecodeScatterItem extend[2] = {{a, std::span<const llama_token>(suffix)},
+                                 {b, std::span<const llama_token>(suffix)}};
+  store.decode_scatter(std::span<const DecodeScatterItem>(extend, 2));
+  CHECK(store.kv_pressure().cells_used ==
+        prefix + 2 * static_cast<uint32_t>(suffix.size()));
+  check_books(store, {root, a, b});
+
+  fast_forward(root, a, store);
+  CHECK(store.get(a) == nullptr);
+  CHECK(kv::pos_max(ctx, root_seq) == -1);
+  CHECK(store.kv_pressure().cells_used ==
+        prefix + 2 * static_cast<uint32_t>(suffix.size()));
+  check_books(store, {root, b});
+
+  prune(b, store);
+  CHECK(kv::pos_max(ctx, b_seq) == -1);
+  const uint32_t after_lifecycle =
+      prefix + static_cast<uint32_t>(suffix.size());
+  CHECK(store.kv_pressure().cells_used == after_lifecycle);
+  check_books(store, {root});
+  CHECK(store.get(root)->position == static_cast<llama_pos>(after_lifecycle));
+  CHECK(kv::pos_max(ctx, store.get(root)->seq_id) ==
+        store.get(root)->position - 1);
 
   const uint32_t n_ctx = llama_n_ctx(ctx);
   const llama_token fill = tokens.back();
-  uint32_t accepted = static_cast<uint32_t>(tokens.size());
+  uint32_t accepted = after_lifecycle;
   bool refused = false;
   int refused_rc = 0;
 
@@ -120,8 +156,8 @@ TEST_CASE(
   llama_free(ctx);
 }
 
-TEST_CASE(
-    "kv book parity: fork, child work and prune keep sibling books isolated") {
+TEST_CASE("branch integration: kv book parity fork, child work and prune keep "
+          "sibling books isolated") {
   REQUIRE_MODEL();
   TestConfig::LlamaBackendGuard guard;
   auto model = TestConfig::acquire_test_model();
@@ -198,8 +234,8 @@ TEST_CASE(
   llama_free(ctx);
 }
 
-TEST_CASE("multimodal: kv book parity across image slack, fork, fast-forward "
-          "and retainOnly") {
+TEST_CASE("multimodal: a fast-forwarded kv book parity turn keeps inherited "
+          "slack") {
   REQUIRE_VL();
   TestConfig::LlamaBackendGuard guard;
   auto model = TestConfig::acquire_test_model();
@@ -270,19 +306,36 @@ TEST_CASE("multimodal: kv book parity across image slack, fork, fast-forward "
   CHECK(store.get(sibling)->fork_head == image_pos);
   CHECK(store.get(sibling)->img_slack_own == 0);
 
-  // retainOnly keeps the merged root and promotes its inherited slack to own.
-  store.retainOnly(root);
-  CHECK(store.get(sibling) == nullptr);
-  BranchState *kept = store.get(root);
+  // retainOnly(sibling) genuinely promotes inherited slack (own 0 -> slack)
+  // and resets its fork_head (image_pos -> 0).
+  store.retainOnly(sibling);
+  CHECK(store.get(root) == nullptr);
+  BranchState *kept = store.get(sibling);
   REQUIRE(kept != nullptr);
   CHECK(kept->fork_head == 0);
+  CHECK(kept->position == image_pos);
   CHECK(kept->img_slack_own == slack);
   CHECK(kept->img_slack_total == slack);
   CHECK(store.kv_pressure().cells_used ==
-        static_cast<uint32_t>(kept->position) + slack);
-  check_books(store, {root});
+        static_cast<uint32_t>(image_pos) + slack);
+  check_books(store, {sibling});
 
-  prune(root, store);
+  // Keep another branch alive so pruning the slack-owning branch is not masked
+  // by the last-branch auto-reset.
+  BranchHandle keeper =
+      create(ctx, model.get(), store, 0, TestConfig::GreedyParams{}, 512);
+  REQUIRE(keeper != INVALID_HANDLE);
+  auto keeper_tok = tokenizer::tokenize(vocab, " x", false, false);
+  REQUIRE(!keeper_tok.empty());
+  step(keeper, keeper_tok[0], store);
+  check_books(store, {sibling, keeper});
+  CHECK(store.kv_pressure().cells_used ==
+        static_cast<uint32_t>(image_pos) + slack + 1);
+
+  prune(sibling, store);
+  CHECK(store.kv_pressure().cells_used == 1);
+  check_books(store, {keeper});
+  prune(keeper, store);
   CHECK(store.kv_pressure().cells_used == 0);
   store.drain();
   llama_free(ctx);

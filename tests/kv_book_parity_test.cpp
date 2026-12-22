@@ -40,6 +40,12 @@ void tokens(TestStore &ts, BranchHandle h, int n) {
   ts.store.decode_scatter(std::span<const DecodeScatterItem>(&item, 1));
 }
 
+BranchHandle make_keeper(TestStore &ts) {
+  BranchHandle keeper = make_branch(ts);
+  tokens(ts, keeper, 1);
+  return keeper;
+}
+
 void step_one(TestStore &ts, BranchHandle h) {
   DecodeEachItem item{h, 1};
   ts.store.decode_each(std::span<const DecodeEachItem>(&item, 1));
@@ -170,7 +176,15 @@ TEST_CASE("kv book parity: fast_forward conserves cells and moves embedding "
   CHECK(ts.store.kv_pressure().cells_used == cells_before);
   check_books(ts.store, {root});
 
+  // A live keeper prevents the last-branch auto-reset from masking
+  // release(root).
+  BranchHandle keeper = make_keeper(ts);
+  check_books(ts.store, {root, keeper});
+  CHECK(ts.store.kv_pressure().cells_used == cells_before + 1);
   prune(root, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 1);
+  check_books(ts.store, {keeper});
+  prune(keeper, ts.store);
   CHECK(ts.store.kv_pressure().cells_used == 0);
 }
 
@@ -203,7 +217,15 @@ TEST_CASE("kv book parity: retainOnly promotes inherited slack into the "
   CHECK(ts.store.kv_pressure().cells_used == 16);
   check_books(ts.store, {child});
 
+  // Keep another branch alive so pruning the winner tests its slack
+  // subtraction.
+  BranchHandle keeper = make_keeper(ts);
+  check_books(ts.store, {child, keeper});
+  CHECK(ts.store.kv_pressure().cells_used == 17);
   prune(child, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 1);
+  check_books(ts.store, {keeper});
+  prune(keeper, ts.store);
   CHECK(ts.store.kv_pressure().cells_used == 0);
 }
 
@@ -426,6 +448,102 @@ TEST_CASE(
   CHECK(ts.store.kv_pressure().cells_used == 13);
   check_books(ts.store, {child});
 
+  // Keep another branch alive so pruning the winner tests its slack
+  // subtraction.
+  BranchHandle keeper = make_keeper(ts);
+  check_books(ts.store, {child, keeper});
+  CHECK(ts.store.kv_pressure().cells_used == 14);
   prune(child, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 1);
+  check_books(ts.store, {keeper});
+  prune(keeper, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 0);
+}
+
+TEST_CASE("kv book parity: partial decode_segments poisons slack, refuses "
+          "fast_forward, and reuses the slot clean") {
+  TestStore ts;
+  BranchHandle root = make_branch(ts);
+  tokens(ts, root, 4);
+  BranchHandle child = fork(root, ts.store);
+  BranchHandle sibling = fork(root, ts.store);
+  REQUIRE(child != INVALID_HANDLE);
+  REQUIRE(sibling != INVALID_HANDLE);
+  const StateSnapshot root_before = snapshot(*ts.store.get(root));
+  const StateSnapshot sibling_before = snapshot(*ts.store.get(sibling));
+  const uint32_t cells_before = ts.store.kv_pressure().cells_used;
+
+  std::vector<float> row_data(8 * 2, 0.5f);
+  llama_token tail[] = {1, 2};
+  TestSource source;
+  source.segs.resize(2);
+  source.segs[0] = embd_seg(row_data.data(), 8, 2, 2, 1);
+  source.segs[1].kind = lloyal::decode::Segment::Kind::Text;
+  source.segs[1].tokens = tail;
+
+  // Segment 0 (rows) lands; segment 1 (text) is the second decode call and
+  // fails.
+  llamaStubConfig().decode_fail_on_call =
+      llamaStubConfig().decode_call_count + 2;
+  llamaStubConfig().decode_fail_rc = 1;
+  bool threw = false;
+  try {
+    ts.store.decode_segments(child, source);
+  } catch (const lloyal::decode::DecodeError &e) {
+    threw = true;
+    CHECK(e.rc == 1);
+    CHECK(e.partial);
+  }
+  llamaStubConfig().decode_fail_on_call = 0;
+  REQUIRE(threw);
+
+  BranchState *poisoned = ts.store.get(child);
+  REQUIRE(poisoned != nullptr);
+  CHECK(poisoned->poisoned);
+  CHECK(poisoned->position == 6); // fork_head 4 + n_pos 2
+  CHECK(poisoned->img_slack_own == 6);
+  CHECK(poisoned->img_slack_total == 6);
+  CHECK(ts.store.kv_pressure().cells_used == cells_before + 8);
+  check_books(ts.store, {root, child, sibling});
+  check_same(*ts.store.get(root), root_before);
+  check_same(*ts.store.get(sibling), sibling_before);
+
+  // fast_forward refuses the poisoned child before touching books or KV.
+  const StateSnapshot child_before = snapshot(*poisoned);
+  const uint32_t cells_after_failure = ts.store.kv_pressure().cells_used;
+  clear_kv_flags();
+  CHECK_THROWS_AS(fast_forward(root, child, ts.store), std::runtime_error);
+  check_same(*ts.store.get(root), root_before);
+  check_same(*ts.store.get(child), child_before);
+  check_same(*ts.store.get(sibling), sibling_before);
+  CHECK(ts.store.kv_pressure().cells_used == cells_after_failure);
+  CHECK(llamaStubConfig().seq_rm_call_count == 0);
+  CHECK(llamaStubConfig().seq_cp_call_count == 0);
+  CHECK(llamaStubConfig().seq_keep_call_count == 0);
+  check_books(ts.store, {root, child, sibling});
+
+  // Pruning the poisoned child reclaims its own range and slack while root and
+  // sibling stay live.
+  const uint16_t poisoned_slot = handle_index(child);
+  prune(child, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 4);
+  check_books(ts.store, {root, sibling});
+  check_same(*ts.store.get(root), root_before);
+  check_same(*ts.store.get(sibling), sibling_before);
+
+  // The freed slot comes back clean: no inherited slack or poison.
+  BranchHandle reused = make_branch(ts);
+  BranchState *fresh = ts.store.get(reused);
+  REQUIRE(fresh != nullptr);
+  CHECK(handle_index(reused) == poisoned_slot);
+  CHECK(reused != child);
+  CHECK_FALSE(fresh->poisoned);
+  CHECK(fresh->img_slack_own == 0);
+  CHECK(fresh->img_slack_total == 0);
+  check_books(ts.store, {root, sibling, reused});
+
+  prune(reused, ts.store);
+  prune(sibling, ts.store);
+  prune(root, ts.store);
   CHECK(ts.store.kv_pressure().cells_used == 0);
 }

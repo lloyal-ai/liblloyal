@@ -22,8 +22,7 @@ inline void check_books(branch::BranchStore &store,
   uint32_t expected = 0;
   for (branch::BranchHandle h : live) {
     branch::BranchState *st = store.get(h);
-    if (!st)
-      continue;
+    REQUIRE(st != nullptr);
     CHECK(st->position >= st->fork_head);
     CHECK(st->img_slack_own <= st->img_slack_total);
     expected += owned_cells(*st);
