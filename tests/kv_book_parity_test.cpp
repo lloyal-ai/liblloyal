@@ -404,11 +404,17 @@ TEST_CASE("kv book parity: prefill, step and pruneSubtree move and release the "
   REQUIRE(grandchild != INVALID_HANDLE);
   rows(ts, grandchild, 8, 2); // +8 cells, +2 positions, 6 slack
 
-  check_books(ts.store, {root, child, grandchild});
-  CHECK(ts.store.kv_pressure().cells_used == 6 + 1 + 8);
+  // Keep an unrelated branch alive so the last-branch auto-reset cannot mask
+  // pruneSubtree's release arithmetic, including the grandchild's slack.
+  BranchHandle keeper = make_keeper(ts);
+  check_books(ts.store, {root, child, grandchild, keeper});
+  CHECK(ts.store.kv_pressure().cells_used == 6 + 1 + 8 + 1);
   CHECK(ts.store.get(grandchild)->img_slack_own == 6);
 
   pruneSubtree(root, ts.store);
+  CHECK(ts.store.kv_pressure().cells_used == 1);
+  check_books(ts.store, {keeper});
+  prune(keeper, ts.store);
   CHECK(ts.store.kv_pressure().cells_used == 0);
 }
 
