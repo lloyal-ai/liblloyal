@@ -104,6 +104,7 @@ llama_memory_t llama_get_memory(llama_context * /*ctx*/) {
 bool llama_memory_seq_rm(llama_memory_t /*mem*/, llama_seq_id seq,
                          llama_pos p0, llama_pos p1) {
   g_stub_config.seq_rm_called = true;
+  g_stub_config.seq_rm_call_count++;
   g_stub_config.seq_rm_seq = seq;
   g_stub_config.seq_rm_p0 = p0;
   g_stub_config.seq_rm_p1 = p1;
@@ -124,6 +125,7 @@ void llama_memory_seq_cp(llama_memory_t /*mem*/, llama_seq_id src,
                          llama_seq_id dst, llama_pos p0, llama_pos p1) {
   auto& cfg = llamaStubConfig();
   cfg.seq_cp_called = true;
+  cfg.seq_cp_call_count++;
   cfg.seq_cp_src = src;
   cfg.seq_cp_dst = dst;
   cfg.seq_cp_p0 = p0;
@@ -133,6 +135,7 @@ void llama_memory_seq_cp(llama_memory_t /*mem*/, llama_seq_id src,
 void llama_memory_seq_keep(llama_memory_t /*mem*/, llama_seq_id seq) {
   auto& cfg = llamaStubConfig();
   cfg.seq_keep_called = true;
+  cfg.seq_keep_call_count++;
   cfg.seq_keep_seq = seq;
 }
 

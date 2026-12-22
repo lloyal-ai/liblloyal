@@ -36,6 +36,7 @@ add_executable(TestRunner
   embedding_test.cpp
   metrics_test.cpp
   branch_test.cpp
+  kv_book_parity_test.cpp
   stubs/llama_stubs.cpp
 )
 
@@ -392,6 +393,7 @@ if(LLOYAL_BUILD_INTEGRATION_TESTS)
     integration/decode_failure_integration_test.cpp
     integration/contrastive_logits_test.cpp
     integration/multimodal_integration_test.cpp
+    integration/kv_book_parity_integration_test.cpp
   )
   lloyal_link_llama(IntegrationRunner)
   target_link_libraries(IntegrationRunner PRIVATE doctest::doctest)

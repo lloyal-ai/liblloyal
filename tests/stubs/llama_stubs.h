@@ -287,12 +287,14 @@ struct LlamaStubConfig {
     // Sequence removal tracking — mirrors the seq_cp fields below, so a test
     // can assert that a failed decode rolled back exactly what it wrote.
     bool seq_rm_called = false;
+    int seq_rm_call_count = 0;
     llama_seq_id seq_rm_seq = -1;
     llama_pos seq_rm_p0 = -1;
     llama_pos seq_rm_p1 = -1;
 
     // Sequence copy tracking (System 2)
     bool seq_cp_called = false;
+    int seq_cp_call_count = 0;
     llama_seq_id seq_cp_src = -1;
     llama_seq_id seq_cp_dst = -1;
     llama_pos seq_cp_p0 = -1;
@@ -300,6 +302,7 @@ struct LlamaStubConfig {
 
     // Sequence keep tracking (System 2)
     bool seq_keep_called = false;
+    int seq_keep_call_count = 0;
     llama_seq_id seq_keep_seq = -1;
 
     // Per-sequence state operations
