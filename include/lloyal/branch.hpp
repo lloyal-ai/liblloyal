@@ -3256,6 +3256,18 @@ inline llama_pos get_position(BranchHandle handle, BranchStore& s) {
 }
 
 /**
+ * @brief Get the highest KV position currently occupied by a branch's sequence (-1 when inactive)
+ * @param handle Branch handle
+ * @param s Branch store
+ * @return Highest occupied position, or -1
+ */
+inline llama_pos get_max_position(BranchHandle handle, BranchStore& s) {
+  const BranchState* state = s.get(handle);
+  if (!state || state->seq_id == NO_LEASE) return -1;
+  return kv::pos_max(state->ctx, state->seq_id);
+}
+
+/**
  * @brief Get the branch's fork head (parent position at fork time)
  * @param handle Branch handle
  * @param s Branch store
