@@ -1860,13 +1860,17 @@ TEST_CASE("branch: decode_segments reports each input's progress as its segments
   src.inputs = {-1, 0, 0, 0, -1};
 
   std::vector<lloyal::decode::SegmentProgress> seen;
-  ts.store.decode_segments(h, src, [&](const lloyal::decode::SegmentProgress& p) { seen.push_back(p); });
+  const auto result = ts.store.decode_segments(h, src, [&](const lloyal::decode::SegmentProgress& p) { seen.push_back(p); });
 
   // Only the input's own segments report, each with its running total.
   REQUIRE(seen.size() == 3);
   CHECK(seen[0].input == 0); CHECK(seen[0].landed == 4);  CHECK(seen[0].total == 10);
   CHECK(seen[1].input == 0); CHECK(seen[1].landed == 6);  CHECK(seen[1].total == 10);
   CHECK(seen[2].input == 0); CHECK(seen[2].landed == 10); CHECK(seen[2].total == 10);
+  // The landed media spans carry the same input attribution.
+  REQUIRE(result.media.size() == 2);
+  CHECK(result.media[0].input == 0); CHECK(result.media[0].p0 == 2); CHECK(result.media[0].p1 == 6);
+  CHECK(result.media[1].input == 0); CHECK(result.media[1].p0 == 8); CHECK(result.media[1].p1 == 12);
   prune(h, ts.store);
 }
 
