@@ -1849,24 +1849,33 @@ TEST_CASE("branch: decode_segments reports each input's progress as its segments
   llama_token prompt[] = {1, 2};
   llama_token inside[] = {3, 4};
   llama_token tail[] = {5};
+  llama_token after[] = {6};
   std::vector<float> rows(4 * 2, 0.5f);
   InputSource src;
-  src.segs.resize(5);
+  src.segs.resize(7);
   src.segs[0].kind = lloyal::decode::Segment::Kind::Text; src.segs[0].tokens = prompt;
   src.segs[1] = embd_seg(rows.data(), 4, 2, 4, 1);
   src.segs[2].kind = lloyal::decode::Segment::Kind::Text; src.segs[2].tokens = inside;
   src.segs[3] = embd_seg(rows.data(), 4, 2, 4, 1);
   src.segs[4].kind = lloyal::decode::Segment::Kind::Text; src.segs[4].tokens = tail;
-  src.inputs = {-1, 0, 0, 0, -1};
+  src.segs[5] = embd_seg(rows.data(), 4, 2, 4, 1);
+  src.segs[6].kind = lloyal::decode::Segment::Kind::Text; src.segs[6].tokens = after;
+  src.inputs = {-1, 0, 0, 0, -1, 1, -1};
 
   std::vector<lloyal::decode::SegmentProgress> seen;
-  ts.store.decode_segments(h, src, [&](const lloyal::decode::SegmentProgress& p) { seen.push_back(p); });
+  const auto result = ts.store.decode_segments(h, src, [&](const lloyal::decode::SegmentProgress& p) { seen.push_back(p); });
 
   // Only the input's own segments report, each with its running total.
-  REQUIRE(seen.size() == 3);
+  REQUIRE(seen.size() == 4);
   CHECK(seen[0].input == 0); CHECK(seen[0].landed == 4);  CHECK(seen[0].total == 10);
   CHECK(seen[1].input == 0); CHECK(seen[1].landed == 6);  CHECK(seen[1].total == 10);
   CHECK(seen[2].input == 0); CHECK(seen[2].landed == 10); CHECK(seen[2].total == 10);
+  CHECK(seen[3].input == 1); CHECK(seen[3].landed == 4);  CHECK(seen[3].total == 4);
+  // The landed media spans carry the same input attribution, including a distinct second input.
+  REQUIRE(result.media.size() == 3);
+  CHECK(result.media[0].input == 0); CHECK(result.media[0].p0 == 2);  CHECK(result.media[0].p1 == 6);
+  CHECK(result.media[1].input == 0); CHECK(result.media[1].p0 == 8);  CHECK(result.media[1].p1 == 12);
+  CHECK(result.media[2].input == 1); CHECK(result.media[2].p0 == 13); CHECK(result.media[2].p1 == 17);
   prune(h, ts.store);
 }
 

@@ -471,9 +471,17 @@ struct DecodeScatterItem {
 /// What a heterogeneous prefill consumed. `cells` is KV cells added (the
 /// pressure cost); `advance` is how far the branch position moved. They
 /// differ when an EMBD segment's n_pos < n_rows.
+struct MediaSpan {
+  int32_t input = -1;
+  llama_pos p0 = 0;
+  llama_pos p1 = 0;
+};
+
 struct DecodeSegmentsResult {
   int64_t cells = 0;
   llama_pos advance = 0;
+  /** Media spans landed by this prefill, attributed to their input index. */
+  std::vector<MediaSpan> media;
 };
 
 /**
@@ -1597,8 +1605,10 @@ public:
         if (seg.kind == decode::Segment::Kind::Text) {
           land_tokens(*state, seg.cells, -1);
         } else {
+          const llama_pos p0 = state->position;
           land_rows(*state, seg.cells, seg.n_pos, seg.has_logits,
                     whole_stream ? nullptr : segment_pos_.data(), !whole_stream);
+          result.media.push_back({source.input_of(seg.index), p0, state->position});
         }
         result.cells += seg.cells;
         report(seg);
