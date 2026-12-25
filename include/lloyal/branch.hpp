@@ -1608,9 +1608,7 @@ public:
           const llama_pos p0 = state->position;
           land_rows(*state, seg.cells, seg.n_pos, seg.has_logits,
                     whole_stream ? nullptr : segment_pos_.data(), !whole_stream);
-          if (!whole_stream) {
-            result.media.push_back({source.input_of(seg.index), p0, state->position});
-          }
+          result.media.push_back({source.input_of(seg.index), p0, state->position});
         }
         result.cells += seg.cells;
         report(seg);
